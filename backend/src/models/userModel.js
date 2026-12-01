@@ -18,9 +18,24 @@ class UserModel {
     return rows;
   }
 
+  async findAllWithPasswords() {
+    const { rows } = await pool.query(
+      "SELECT id, username, email, password FROM users ORDER BY username, id",
+    );
+    return rows;
+  }
+
   async findById(id) {
     const { rows } = await pool.query(
       "SELECT id, username, email FROM users WHERE id::text = $1",
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  async findByIdWithPassword(id) {
+    const { rows } = await pool.query(
+      "SELECT id, username, email, password FROM users WHERE id::text = $1",
       [id],
     );
     return rows[0] || null;

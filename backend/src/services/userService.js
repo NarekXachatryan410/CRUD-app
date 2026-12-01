@@ -1,6 +1,7 @@
 const { randomUUID } = require("node:crypto");
 const { compare, hash } = require("bcrypt");
 const userModel = require("../models/userModel");
+const mongoUserModel = require("../models/mongoUserModel");
 
 class ServiceError extends Error {
   constructor(message, statusCode = 400) {
@@ -44,14 +45,36 @@ class UserService {
     }
 
     const passwordHash = await hash(password, 10);
+    const record = {
+      id: randomUUID(),
+      ...profile,
+      password: passwordHash,
+    };
+
+    let user;
     try {
-      return await userModel.create({
-        id: randomUUID(),
-        ...profile,
-        password: passwordHash,
-      });
+      user = await userModel.create(record);
     } catch (error) {
       mapDatabaseError(error);
+    }
+
+    try {
+      await mongoUserModel.save(record);
+      return user;
+    } catch {
+      try {
+        await userModel.deleteById(record.id);
+      } catch (rollbackError) {
+        console.error("Could not roll back PostgreSQL user after MongoDB sync failed.", rollbackError.message);
+      }
+      throw new ServiceError("Could not save the user to MongoDB. Please try again.", 503);
+    }
+  }
+
+  async syncExistingUsersToMongo() {
+    const users = await userModel.findAllWithPasswords();
+    for (const user of users) {
+      await mongoUserModel.save(user);
     }
   }
 
@@ -69,19 +92,52 @@ class UserService {
   async updateUser(id, { username, email } = {}) {
     if (!id) throw new ServiceError("User ID is required.");
     const profile = validateProfile(username, email);
+    const previous = await userModel.findByIdWithPassword(id);
+    if (!previous) throw new ServiceError("User not found.", 404);
+
+    let updated;
     try {
-      const user = await userModel.updateById(id, profile);
-      if (!user) throw new ServiceError("User not found.", 404);
-      return user;
+      updated = await userModel.updateById(id, profile);
     } catch (error) {
       mapDatabaseError(error);
+    }
+    if (!updated) throw new ServiceError("User not found.", 404);
+
+    try {
+      await mongoUserModel.save({ ...previous, ...profile });
+      return updated;
+    } catch {
+      try {
+        await userModel.updateById(id, { username: previous.username, email: previous.email });
+      } catch (rollbackError) {
+        console.error("Could not roll back PostgreSQL user after MongoDB sync failed.", rollbackError.message);
+      }
+      throw new ServiceError("Could not update the user in MongoDB. Please try again.", 503);
     }
   }
 
   async deleteUser(id) {
     if (!id) throw new ServiceError("User ID is required.");
-    const deleted = await userModel.deleteById(id);
-    if (!deleted) throw new ServiceError("User not found.", 404);
+    const previous = await userModel.findByIdWithPassword(id);
+    if (!previous) throw new ServiceError("User not found.", 404);
+
+    try {
+      await mongoUserModel.deleteById(id);
+    } catch {
+      throw new ServiceError("Could not delete the user from MongoDB. Please try again.", 503);
+    }
+
+    try {
+      const deleted = await userModel.deleteById(id);
+      if (!deleted) throw new Error("User disappeared before deletion.");
+    } catch {
+      try {
+        await mongoUserModel.save(previous);
+      } catch (rollbackError) {
+        console.error("Could not restore MongoDB user after PostgreSQL delete failed.", rollbackError.message);
+      }
+      throw new ServiceError("Could not delete the user from PostgreSQL. Please try again.", 503);
+    }
   }
 
   async login({ email, password } = {}) {
